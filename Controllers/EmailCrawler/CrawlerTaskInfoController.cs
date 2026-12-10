@@ -9,6 +9,7 @@ using UzonMail.DB.SQL;
 using UzonMail.DB.SQL.Core.Emails;
 using UzonMail.ProPlugin.Controllers.Base;
 using UzonMail.ProPlugin.Services.Crawlers;
+using UzonMail.ProPlugin.Services.License;
 using UzonMail.ProPlugin.SQL;
 using UzonMail.ProPlugin.SQL.EmailCrawler;
 using UzonMail.Utils.Web.Exceptions;
@@ -25,7 +26,8 @@ namespace UzonMail.ProPlugin.Controllers.EmailCrawler
         SqlContextPro dbPro,
         TokenService tokenService,
         CrawlerManager crawlerManager,
-        DebugConfig debugConfig
+        DebugConfig debugConfig,
+        LicenseAccessService license
     ) : ControllerBasePro
     {
         /// <summary>
@@ -133,6 +135,9 @@ namespace UzonMail.ProPlugin.Controllers.EmailCrawler
             // 根据类型启动不同的爬虫
             if (crawlerTaskInfo.Type == CrawlerType.TikTokEmail)
             {
+                if (!license.HasEnterpriseAccess)
+                    return ResponseResult<bool>.Fail("TikTok 采集需要企业版授权");
+
                 // 启动TikTok爬虫
                 crawlerManager.StartTikTokEmailCrawlerInBackground(crawlerTaskInfo);
             }

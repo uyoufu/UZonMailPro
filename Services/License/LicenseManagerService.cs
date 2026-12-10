@@ -1,436 +1,219 @@
-using System.Reflection;
-using DeviceId;
-using log4net;
-using Microsoft.EntityFrameworkCore;
-using Newtonsoft.Json.Linq;
+using System.Security.Cryptography;
+using System.Text.Json;
 using Uamazing.Utils.Web.ResponseModel;
 using UzonMail.CorePlugin.Services.Config;
-using UzonMail.CorePlugin.Services.Permission;
-using UzonMail.DB.SQL;
-using UzonMail.DB.SQL.Core.Settings;
-using UzonMail.Utils.Extensions;
-using UzonMail.Utils.Web.Exceptions;
 using UzonMail.Utils.Web.ResponseModel;
 using UzonMail.Utils.Web.Service;
 
-namespace UzonMail.ProPlugin.Services.License
+namespace UzonMail.ProPlugin.Services.License;
+
+/// <summary>Coordinates explicit licensing operations and offline startup.</summary>
+public sealed class LicenseManagerService(
+    LocalLicenseStore store,
+    LicenseAccessService access,
+    LicenseTokenVerifier verifier,
+    UzonServerLicenseClient client,
+    DebugConfig debugConfig,
+    ILogger<LicenseManagerService> logger
+) : IScopedService
 {
-    /// <summary>
-    /// 授权管理器
-    /// </summary>
-    public class LicenseManagerService(
-        SqlContext sqlContext,
-        HttpClient httpClient,
-        PermissionService permissionService,
-        LicenseAccessService licenseAccess,
-        DebugConfig debugConfig,
-        ILogger<LicenseManagerService> logger
-    ) : IScopedService
+    public string GetDeviceId() => store.GetDeviceId();
+
+    public LicenseInfo Current => access.Current;
+
+    public Task<ResponseResult<LicenseInfo>> Activate(
+        string code,
+        CancellationToken cancellationToken
+    )
     {
-#if DEBUG
-        private const string _licenseAPI = "https://app.uzoncloud.com:2234/api/v1/license-machine";
-        //private const string _licenseAPI = "http://localhost:22443/api/v1/license-machine";
-#else
-        private const string _licenseAPI = "https://app.uzoncloud.com:2234/api/v1/license-machine";
-#endif
-        private static DateTime _lastUpdateDate = DateTime.MinValue;
-        private static readonly string _licenseKey = "license";
+        code = code.Trim();
+        if (code.Length != 43 || !code.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+            return Task.FromResult(Fail("请输入有效的新版激活码"));
 
-        private static readonly string _licenseCodeFilePath = "data/license/license-code.txt";
+        if (!verifier.HasTrustedKeys)
+            return Task.FromResult(Fail("当前部署尚未配置授权验签公钥"));
 
-        /// <summary>
-        /// 授权信息
-        /// </summary>
-        private LicenseInfo LicenseInfo
+        return WithUpdateLock(ct => ActivateCore(code, ct), cancellationToken);
+    }
+
+    public Task<ResponseResult<LicenseInfo>> Refresh(CancellationToken cancellationToken) =>
+        WithUpdateLock(RefreshCore, cancellationToken);
+
+    public Task<ResponseResult<LicenseInfo>> Deactivate(CancellationToken cancellationToken) =>
+        debugConfig.IsDemo
+            ? Task.FromResult(Fail("演示环境下无法删除授权"))
+            : WithUpdateLock(DeactivateCore, cancellationToken);
+
+    public async Task Load(CancellationToken cancellationToken)
+    {
+        await access.UpdateLock.WaitAsync(cancellationToken);
+        try
         {
-            get => licenseAccess.LicenseInfo;
-            set => licenseAccess.LicenseInfo = value;
+            LoadStoredLicense();
         }
-
-        /// <summary>
-        /// 授权文件路径
-        /// </summary>
-        private static readonly ILog _logger = LogManager.GetLogger(typeof(LicenseManagerService));
-
-        /// <summary>
-        /// 从数据库中判断是否存在专业版及以上的授权码
-        /// </summary>
-        /// <returns></returns>
-        public async Task<bool> IsExistValidLicenseCode()
+        catch (Exception error) when (IsStorageError(error))
         {
-            var licenseSetting = await sqlContext
-                .AppSettings.Where(x => x.Key == _licenseKey)
-                .OrderByDescending(x => x.DateTime)
-                .FirstOrDefaultAsync();
-
-            if (licenseSetting != null)
-            {
-                return licenseSetting.DateTime >= DateTime.UtcNow;
-            }
-
-            // 其它情况
-            // 如何授权存在，则返回 true
-            if (LicenseInfo.LicenseType > LicenseType.Community)
-                return true;
-
-            // 若存在本地授权码文件，则认为授权存在
-            return File.Exists(_licenseCodeFilePath);
+            logger.LogWarning("Could not load offline license ({ErrorType})", error.GetType().Name);
         }
-
-        private static async Task SaveLicenseCode(string licenseCode)
+        finally
         {
-            // 创建目录
-            Directory.CreateDirectory(Path.GetDirectoryName(_licenseCodeFilePath)!);
-            await File.WriteAllTextAsync(_licenseCodeFilePath, licenseCode);
-        }
-
-        /// <summary>
-        /// 更新 License
-        /// </summary>
-        /// <param name="licenseCode"></param>
-        /// <returns></returns>
-        public async Task<ResponseResult<LicenseInfo>> UpdateLicense(string licenseCode)
-        {
-            if (string.IsNullOrEmpty(licenseCode))
-                return ResponseResult<LicenseInfo>.Fail("授权码不能为空");
-
-            // 更新授权
-            var deviceId = GetDeviceId();
-            var addLicenseUrl = $"{_licenseAPI}?licenseCode={licenseCode}&machineId={deviceId}";
-            HttpResponseMessage response;
-            try
-            {
-                response = await httpClient.PostAsync(addLicenseUrl, null);
-            }
-            catch (HttpRequestException e)
-            {
-                _logger.Warn(e.Message);
-                return ResponseResult<LicenseInfo>.Fail("无法连接到授权服务器，请检查网络设置");
-            }
-
-            var responseResult = await response.ToResponseResult<bool>();
-            if (!responseResult.Ok)
-            {
-                return ResponseResult<LicenseInfo>.Fail(responseResult.Message);
-            }
-
-            // 下载授权信息
-            var license = await DownloadLicense();
-            if (license == null)
-                return ResponseResult<LicenseInfo>.Fail("授权码无效");
-            LicenseInfo = license;
-            _lastUpdateDate = DateTime.UtcNow;
-
-            // 将授权码更新到数据库中
-            var systemSettings = await sqlContext.AppSettings.FirstOrDefaultAsync(x =>
-                x.Key == _licenseKey
-            );
-            if (systemSettings == null)
-            {
-                systemSettings = new AppSetting()
-                {
-                    Key = _licenseKey,
-                    StringValue = licenseCode,
-                    DateTime = license.ExpireDate
-                };
-                sqlContext.AppSettings.Add(systemSettings);
-            }
-            else
-            {
-                systemSettings.StringValue = licenseCode;
-                systemSettings.DateTime = license.ExpireDate;
-            }
-            await sqlContext.SaveChangesAsync();
-
-            // 将授权码缓存到本机磁盘中，防止数据库删除后，授权无效
-            await SaveLicenseCode(licenseCode);
-
-            // 清除授权缓存
-            await permissionService.ResetAllUserPermissionsCache();
-
-            return license.ToSuccessResponse();
-        }
-
-        /// <summary>
-        /// 重新更新已有的授权
-        /// </summary>
-        /// <returns></returns>
-        public async Task<ResponseResult<LicenseInfo>> UpdateExistingLicense()
-        {
-            // 判断是否存在授权码
-            var existLicenseCode = await IsExistValidLicenseCode();
-            if (!existLicenseCode)
-            {
-                return ResponseResult<LicenseInfo>.Success(LicenseInfo);
-            }
-
-            // 下载授权信息
-            var licenseInfo = await GetLicenseInfo(false);
-
-            // 清除授权缓存
-            await permissionService.ResetAllUserPermissionsCache();
-            return licenseInfo.ToSuccessResponse();
-        }
-
-        /// <summary>
-        /// 获取授权信息
-        /// 若没有授权信息，会先从服务器验证
-        /// 若验证失败，则会返回一个默认的授权
-        /// </summary>
-        /// <param name="forceUpdate">强制更新</param>
-        /// <returns></returns>
-        public async Task<LicenseInfo> GetLicenseInfo(bool forceUpdate = true)
-        {
-            //#if DEBUG
-            //            _licenseInfo ??= LicenseInfo.CreateEnterpriseLicense();
-            //            return _licenseInfo;
-            //#endif
-
-            // 如果过期了，则从数据库中获取
-            // 只有更新日期超过一天才会去请求授权服务器
-            if (
-                forceUpdate
-                && LicenseInfo != null
-                && LicenseInfo.ExpireDate > DateTime.UtcNow
-                && _lastUpdateDate.AddDays(1) > DateTime.UtcNow
-            )
-            {
-                return LicenseInfo;
-            }
-
-            var defaultLicenseInfo = LicenseInfo.CreateDefaultLicense();
-            _lastUpdateDate = DateTime.UtcNow;
-
-            // 如果更新的日期大于当前日期，说明系统时间被修改了
-            if (_lastUpdateDate > DateTime.UtcNow)
-            {
-                _logger.Warn("请勿修改系统日期");
-                LicenseInfo = defaultLicenseInfo;
-                return LicenseInfo;
-            }
-
-            var license = await DownloadLicense();
-            if (license == null)
-            {
-                LicenseInfo = defaultLicenseInfo;
-                return LicenseInfo;
-            }
-            else
-            {
-                LicenseInfo = defaultLicenseInfo;
-            }
-
-            // 更新授权信息
-            LicenseInfo = license;
-            _lastUpdateDate = DateTime.UtcNow;
-
-            // 判断是否已经过期
-            if (LicenseInfo.ExpireDate <= DateTime.UtcNow)
-            {
-                _logger.Warn("当前授权已过期，请联系 260827400@qq.com 续费");
-                LicenseInfo = defaultLicenseInfo;
-            }
-
-            return LicenseInfo;
-        }
-
-        /// <summary>
-        /// 下载授权
-        /// </summary>
-        /// <returns></returns>
-        private async Task<LicenseInfo?> DownloadLicense()
-        {
-            // 判断数据库中是否有 license
-            //if (checkLicenseExist)
-            //{
-            //    var systemSettings = await sqlContext.SystemSettings.FirstOrDefaultAsync(x => x.Key == _licenseKey);
-            //    if (systemSettings == null) return null;
-            //}
-
-            var deviceId = GetDeviceId();
-
-            // 向授权服务器请求授权信息
-            HttpResponseMessage response;
-            try
-            {
-                response = await httpClient.GetAsync($"{_licenseAPI}?machineId={deviceId}");
-            }
-            catch (Exception e)
-            {
-                _logger.Warn(e.Message);
-                _logger.Warn($"无法连接到授权服务器，无法提供授权功能");
-                return null;
-            }
-
-            var responseResult = await response.ToResponseResult<string>();
-            if (!responseResult.Ok)
-            {
-                _logger.Warn(responseResult.Message);
-                return null;
-            }
-            var dataString = responseResult.Data;
-            if (string.IsNullOrEmpty(dataString))
-            {
-                return null;
-            }
-
-            // 解密
-            // 从嵌入的资源中获取密钥
-            using var stream = Assembly
-                .GetExecutingAssembly()
-                .GetManifestResourceStream("UzonMail.ProPlugin.Services.License.PrivateKey.pem");
-            if (stream == null)
-            {
-                var assembly = Assembly.GetExecutingAssembly();
-                foreach (var resourceName in assembly.GetManifestResourceNames())
-                {
-                    logger.LogInformation("ManifestResourceName: {resourceName}", resourceName);
-                }
-                return null;
-            }
-
-            using var streamReader = new StreamReader(stream);
-            var privateKey = streamReader.ReadToEnd();
-            if (string.IsNullOrEmpty(responseResult.Data))
-                return null;
-
-            // base64 字符串转为 byte[]
-            var privateKeyBytes = Convert.FromBase64String(responseResult.Data);
-            var jsonString = privateKeyBytes.FromRSA(privateKey);
-            var jsonData = JObject.Parse(jsonString);
-            if (jsonData == null)
-                return null;
-            return jsonData.ToObject<LicenseInfo>();
-        }
-
-        /// <summary>
-        /// 获取机器码
-        /// </summary>
-        /// <returns></returns>
-        public string GetDeviceId()
-        {
-            // 判断是否有机器码文件，若没有，则新增
-            var fileTokenPath = GetDeviceTokenPath();
-            string deviceId;
-            if (IsContainerEnv())
-            {
-                _logger.Info("检测到 Docker 环境, 使用自定义识别码");
-                deviceId = new DeviceIdBuilder().AddFileToken(fileTokenPath).ToString();
-            }
-            else
-            {
-                // 获取机器识别码
-                deviceId = new DeviceIdBuilder()
-                    .AddOsVersion()
-                    .AddMachineName()
-                    .AddUserName()
-                    .AddMacAddress()
-                    .AddFileToken(fileTokenPath)
-                    .ToString();
-            }
-
-            _logger.Info($"当前机器码: {deviceId}");
-            return deviceId;
-        }
-
-        /// <summary>
-        /// 判断是否是容器环境
-        /// </summary>
-        /// <returns></returns>
-        private bool IsContainerEnv()
-        {
-            return IsVirtualEnvByCGroup() || IsVirtualEnvByEnvFile();
-        }
-
-        private bool IsVirtualEnvByCGroup()
-        {
-            if (!File.Exists("/proc/1/cgroup"))
-                return false;
-            string[] lines = File.ReadAllLines("/proc/1/cgroup");
-            var isDocker =
-                lines.Any(line => line.Contains("docker") || line.Contains("kubepods"))
-                || lines.Any(line => line.Contains("lxc"))
-                || lines.Any(line => line.Contains("libvirt"))
-                || lines.Any(line => line.Contains("openvz"));
-            return isDocker;
-        }
-
-        private bool IsVirtualEnvByEnvFile()
-        {
-            return File.Exists("/.dockerenv");
-        }
-
-        /// <summary>
-        /// 获取设备 Token 路径
-        /// 1. 若有 AppData 中包含，则优先使用 AppData 中的数据
-        /// 2. 若没有，则从 data/device/device-token.txt 复制
-        /// </summary>
-        /// <returns></returns>
-        private string GetDeviceTokenPath()
-        {
-            var fileTokenPath = "data/device/device-token.txt";
-            var localAppData = Environment.GetFolderPath(
-                Environment.SpecialFolder.LocalApplicationData
-            );
-            var fullTokenPath = Path.Combine(localAppData, "UzonMail/device-token.txt");
-            if (File.Exists(fullTokenPath))
-                return fullTokenPath;
-
-            // 不存在时，判断用户目录下是否包含
-            if (File.Exists(fileTokenPath))
-            {
-                // 复制到用户配置目录
-                var localTokenDirectory =
-                    Path.GetDirectoryName(fullTokenPath)
-                    ?? throw new InvalidOperationException("无法确定设备令牌目录");
-                Directory.CreateDirectory(localTokenDirectory);
-                File.Copy(fileTokenPath, fullTokenPath);
-                return fullTokenPath;
-            }
-
-            // 若都不存在，直接创建一个
-            // 创建目录
-            var fallbackTokenDirectory =
-                Path.GetDirectoryName(fileTokenPath)
-                ?? throw new InvalidOperationException("无法确定备用设备令牌目录");
-            Directory.CreateDirectory(fallbackTokenDirectory);
-            // 保存内容
-            File.WriteAllText(fileTokenPath, Guid.NewGuid().ToString());
-
-            // 重新获取
-            return GetDeviceTokenPath();
-        }
-
-        /// <summary>
-        /// 移除当前机器上的 License
-        /// </summary>
-        /// <returns></returns>
-        public async Task<LicenseInfo> RemoveLicense()
-        {
-            if (debugConfig.IsDemo)
-            {
-                throw new KnownException("演示环境下无法删除授权");
-            }
-
-            var deviceId = GetDeviceId();
-            try
-            {
-                // 请求删除授权
-                var response = await httpClient.DeleteAsync($"{_licenseAPI}/machines/{deviceId}");
-
-                // 恢复授权
-                licenseAccess.LicenseInfo = LicenseInfo.CreateDefaultLicense();
-                // 重置权限缓存
-                // 清除授权缓存
-                await permissionService.ResetAllUserPermissionsCache();
-            }
-            catch (HttpRequestException e)
-            {
-                _logger.Warn(e.Message);
-                _logger.Warn($"无法连接到授权服务器，操作失败");
-            }
-
-            return licenseAccess.LicenseInfo;
+            access.UpdateLock.Release();
         }
     }
+
+    private async Task<ResponseResult<LicenseInfo>> ActivateCore(
+        string code,
+        CancellationToken cancellationToken
+    )
+    {
+        var stored = store.Read();
+        if (!await ReleasePrevious(stored, cancellationToken))
+            return Fail("旧授权解绑尚未完成，请先重试解绑");
+        var deviceId = store.GetDeviceId();
+        if (
+            stored?.Code == code
+            && verifier.Verify(stored.Token, deviceId, DateTimeOffset.UtcNow) is { } current
+        )
+        {
+            access.Publish(current);
+            return Success();
+        }
+
+        var response = await client.Activate(code, deviceId, cancellationToken);
+        if (response.Status != LicenseResponseStatus.Success)
+            return ServerFailure(response.Status);
+
+        var license = verifier.Verify(response.Token, deviceId, DateTimeOffset.UtcNow);
+        if (license is null || response.Token is null)
+            return Fail("授权服务器返回的许可证无法验证");
+
+        var pending = stored?.Code != code ? stored?.Code : null;
+        var replacement = new StoredLicense(code, response.Token, pending);
+        store.Write(replacement);
+        access.Publish(license);
+        try
+        {
+            await ReleasePrevious(replacement, cancellationToken);
+        }
+        catch (Exception error) when (IsStorageError(error))
+        {
+            logger.LogWarning(
+                "Could not save old license release result ({ErrorType})",
+                error.GetType().Name
+            );
+        }
+        return Success();
+    }
+
+    private async Task<ResponseResult<LicenseInfo>> RefreshCore(CancellationToken cancellationToken)
+    {
+        var stored = LoadStoredLicense();
+        return await ReleasePrevious(stored, cancellationToken)
+            ? Success()
+            : Fail("旧授权解绑尚未完成，请稍后重试");
+    }
+
+    private async Task<ResponseResult<LicenseInfo>> DeactivateCore(
+        CancellationToken cancellationToken
+    )
+    {
+        var stored = store.Read();
+        if (!await ReleasePrevious(stored, cancellationToken))
+            return Fail("旧授权解绑尚未完成，请稍后重试");
+
+        if (
+            stored is not null
+            && verifier.Verify(stored.Token, store.GetDeviceId(), DateTimeOffset.UtcNow) is not null
+        )
+        {
+            var response = await client.Deactivate(
+                stored.Code,
+                store.GetDeviceId(),
+                cancellationToken
+            );
+            if (!ReleaseConfirmed(response))
+                return ServerFailure(response.Status);
+        }
+
+        store.Remove();
+        access.Publish(null);
+        return Success();
+    }
+
+    private async Task<bool> ReleasePrevious(
+        StoredLicense? stored,
+        CancellationToken cancellationToken
+    )
+    {
+        if (stored?.PendingRelease is not { } pending)
+            return true;
+
+        var response = await client.Deactivate(pending, store.GetDeviceId(), cancellationToken);
+        if (!ReleaseConfirmed(response))
+        {
+            logger.LogWarning("Old license release is pending ({Status})", response.Status);
+            return false;
+        }
+
+        store.Write(stored with { PendingRelease = null });
+        return true;
+    }
+
+    private StoredLicense? LoadStoredLicense()
+    {
+        var stored = store.Read();
+        access.Publish(
+            stored is null
+                ? null
+                : verifier.Verify(stored.Token, store.GetDeviceId(), DateTimeOffset.UtcNow)
+        );
+        return stored;
+    }
+
+    private async Task<ResponseResult<LicenseInfo>> WithUpdateLock(
+        Func<CancellationToken, Task<ResponseResult<LicenseInfo>>> action,
+        CancellationToken cancellationToken
+    )
+    {
+        await access.UpdateLock.WaitAsync(cancellationToken);
+        try
+        {
+            return await action(cancellationToken);
+        }
+        catch (Exception error) when (IsStorageError(error))
+        {
+            logger.LogWarning(
+                "Offline license storage operation failed ({ErrorType})",
+                error.GetType().Name
+            );
+            return Fail("无法读取或保存本机授权，请检查数据目录");
+        }
+        finally
+        {
+            access.UpdateLock.Release();
+        }
+    }
+
+    private static bool IsStorageError(Exception error) =>
+        error
+            is IOException
+                or UnauthorizedAccessException
+                or CryptographicException
+                or JsonException;
+
+    private static bool ReleaseConfirmed(LicenseResponse response) =>
+        response.Status is LicenseResponseStatus.Success or LicenseResponseStatus.InvalidActivation;
+
+    private ResponseResult<LicenseInfo> Success() => Current.ToSuccessResponse();
+
+    private static ResponseResult<LicenseInfo> Fail(string message) =>
+        ResponseResult<LicenseInfo>.Fail(message);
+
+    private static ResponseResult<LicenseInfo> ServerFailure(LicenseResponseStatus status) =>
+        status switch
+        {
+            LicenseResponseStatus.InvalidActivation => Fail("激活码无效、已过期或已撤销"),
+            LicenseResponseStatus.DeviceLimitReached => Fail("激活码已达到设备名额上限"),
+            _ => Fail("授权服务器暂时不可用，请稍后重试")
+        };
 }

@@ -9,6 +9,7 @@ using UzonMail.DB.SQL.Core.EmailSending;
 using UzonMail.ProPlugin.Controllers.Base;
 using UzonMail.ProPlugin.Controllers.IPWarmUp.DTOs;
 using UzonMail.ProPlugin.Services.IpWarmUp;
+using UzonMail.ProPlugin.Services.License;
 using UzonMail.ProPlugin.SQL;
 using UzonMail.ProPlugin.SQL.IPWarmUp;
 using UzonMail.Utils.Web.PagingQuery;
@@ -24,7 +25,8 @@ namespace UzonMail.ProPlugin.Controllers.IPWarmUp
         SqlContextPro dbPro,
         SqlContext db,
         IpWarmUpTaskService ipWarmUpTaskService,
-        SendingGroupService sendingGroupService
+        SendingGroupService sendingGroupService,
+        LicenseAccessService license
     ) : ControllerBasePro
     {
         /// <summary>
@@ -38,6 +40,9 @@ namespace UzonMail.ProPlugin.Controllers.IPWarmUp
             [FromBody] WarmUpPlanData data
         )
         {
+            if (!license.HasProfessionalAccess)
+                return ResponseResult<IpWarmUpUpPlan>.Fail("IP 预热需要专业版授权");
+
             var tokenPayloads = tokenService.GetTokenPayloads();
             data.UserId = tokenPayloads.UserId;
 

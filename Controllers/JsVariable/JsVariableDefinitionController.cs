@@ -8,6 +8,7 @@ using UzonMail.DB.Extensions;
 using UzonMail.DB.Managers.Cache;
 using UzonMail.ProPlugin.Controllers.Base;
 using UzonMail.ProPlugin.Services.EmailDecorators.JsVariable;
+using UzonMail.ProPlugin.Services.License;
 using UzonMail.ProPlugin.SQL;
 using UzonMail.ProPlugin.SQL.JsVariable;
 using UzonMail.Utils.Web.PagingQuery;
@@ -23,7 +24,8 @@ namespace UzonMail.ProPlugin.Controllers.JsVariable
     public class JsFunctionDefinitionController(
         SqlContextPro dbPro,
         TokenService tokenService,
-        IDBCacheManager cacheManager
+        IDBCacheManager cacheManager,
+        LicenseAccessService license
     ) : ControllerBasePro
     {
         [HttpPost]
@@ -132,6 +134,9 @@ namespace UzonMail.ProPlugin.Controllers.JsVariable
         [HttpGet("test/{definitionId:long}")]
         public async Task<ResponseResult<string>> TestJsFunctionDefinition(long definitionId)
         {
+            if (!license.HasProfessionalAccess)
+                return ResponseResult<string>.Fail("执行 JS 变量需要专业版授权");
+
             var userId = tokenService.GetUserSqlId();
             var definition = await dbPro
                 .JsFunctionDefinitions.Where(x => x.UserId == userId && definitionId == x.Id)

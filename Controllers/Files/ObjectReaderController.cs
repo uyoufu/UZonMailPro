@@ -7,19 +7,25 @@ using UzonMail.CorePlugin.Services.Settings;
 using UzonMail.DB.SQL;
 using UzonMail.DB.SQL.Core.Files;
 using UzonMail.ProPlugin.Controllers.Base;
+using UzonMail.ProPlugin.Services.License;
 using UzonMail.Utils.Web.ResponseModel;
 
 namespace UzonMail.ProPlugin.Controllers.Files
 {
-    public class ObjectReaderController(SqlContext db, TokenService tokenService)
-        : ControllerBasePro
+    public class ObjectReaderController(
+        SqlContext db,
+        TokenService tokenService,
+        LicenseAccessService license
+    ) : ControllerBasePro
     {
         private static FileExtensionContentTypeProvider _contentTypeProvider = new();
 
-        [Authorize(Roles = "Professional,Enterprise")]
         [HttpGet("persistent")]
         public async Task<ResponseResult<string>> CreateObjectPersistentReader(long fileUsageId)
         {
+            if (!license.HasProfessionalAccess)
+                return string.Empty.ToFailResponse("此功能需要专业版授权");
+
             var userId = tokenService.GetUserSqlId();
             // 查找文件对象
             var fileObject = await db

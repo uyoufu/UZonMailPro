@@ -6,6 +6,7 @@ using UzonMail.CorePlugin.Services.SendCore;
 using UzonMail.DB.Extensions;
 using UzonMail.DB.SQL;
 using UzonMail.DB.SQL.Core.EmailSending;
+using UzonMail.ProPlugin.Services.License;
 using UzonMail.ProPlugin.SQL;
 using UzonMail.ProPlugin.SQL.IPWarmUp;
 using UzonMail.Utils.Json;
@@ -16,13 +17,17 @@ namespace UzonMail.ProPlugin.Services.IpWarmUp
     public class IpWarmUpTaskJob(
         SqlContextPro dbPro,
         SqlContext db,
-        SendingGroupService sendingService
+        SendingGroupService sendingService,
+        LicenseAccessService license
     ) : IJob, IScopedService
     {
         private static readonly ILog _logger = LogManager.GetLogger(typeof(IpWarmUpTaskJob));
 
         public async Task Execute(IJobExecutionContext context)
         {
+            if (!license.HasProfessionalAccess)
+                return;
+
             _logger.Info($" IP 预热计划开始执行");
 
             // 获取组 id

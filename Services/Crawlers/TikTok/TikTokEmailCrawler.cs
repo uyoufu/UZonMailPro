@@ -38,7 +38,9 @@ namespace UzonMail.ProPlugin.Services.Crawlers.TikTok
             // 开始爬取
             var recommendGetter = new RecommendAuthorGetter(crawlerTaskParams);
             var recommendVideoInfo = await recommendGetter.Next();
-            while (recommendVideoInfo != null && !RootStep.ShouldStop())
+            while (
+                recommendVideoInfo != null && !RootStep.ShouldStop() && _access.HasEnterpriseAccess
+            )
             {
                 // 判断是否处于爬取中
                 await StartRecommendStep(recommendVideoInfo, crawlerTaskParams);

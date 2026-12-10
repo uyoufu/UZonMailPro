@@ -1,86 +1,43 @@
 using UzonMail.Utils.Web.Service;
 
-namespace UzonMail.ProPlugin.Services.License
+namespace UzonMail.ProPlugin.Services.License;
+
+/// <summary>Grants features from a verified, unexpired local license.</summary>
+public sealed class LicenseAccessService : ISingletonService
 {
-    /// <summary>
-    /// 功能权限服务
-    /// </summary>
-    public class LicenseAccessService : ISingletonService
+    private LicenseInfo? _verified;
+
+    public LicenseInfo Current
     {
-        /// <summary>
-        /// 授权信息
-        /// </summary>
-        public LicenseInfo LicenseInfo { get; set; } = LicenseInfo.CreateDefaultLicense();
-
-        /// <summary>
-        /// 是否存在专业授权
-        /// 企业版本也包含专业版本
-        /// </summary>
-        /// <returns></returns>
-        public async Task<bool> HasProLicense()
+        get
         {
-            return LicenseInfo.ExpireDate > DateTime.UtcNow
-                && LicenseInfo.LicenseType >= LicenseType.Professional;
-        }
-
-        /// <summary>
-        /// 是否存在企业授权
-        /// </summary>
-        /// <returns></returns>
-        public async Task<bool> HasEnterpriseLicense()
-        {
-            return LicenseInfo.ExpireDate > DateTime.UtcNow
-                && LicenseInfo.LicenseType.HasFlag(LicenseType.Enterprise);
-        }
-
-        /// <summary>
-        /// 是否有邮件跟踪的权限
-        /// </summary>
-        /// <param name="licenseInfo"></param>
-        /// <returns></returns>
-        public async Task<bool> HasEmailTrackingAccess()
-        {
-            return await HasEnterpriseLicense();
-        }
-
-        /// <summary>
-        /// 是否有邮件跟踪的权限
-        /// </summary>
-        /// <param name="licenseInfo"></param>
-        /// <returns></returns>
-        public async Task<bool> HasUnsubscribeAccess()
-        {
-            return await HasEnterpriseLicense();
-        }
-
-        /// <summary>
-        /// 是否有Tiktok邮箱爬虫的权限
-        /// </summary>
-        /// <param name="licenseInfo"></param>
-        /// <returns></returns>
-        public async Task<bool> HasTiktokEmailCrawlerAccess()
-        {
-            return await HasEnterpriseLicense();
-        }
-
-        /// <summary>
-        /// 是否有动态代理的权限
-        /// </summary>
-        /// <param name="licenseInfo"></param>
-        /// <returns></returns>
-        public async Task<bool> HasDynamicProxyAccess()
-        {
-            return await HasProLicense();
-        }
-
-        /// <summary>
-        /// 是否有 js 变量替换的权限
-        /// </summary>
-        /// <param name="licenseInfo"></param>
-        /// <returns></returns>
-        public async Task<bool> HasJsVariableAccess()
-        {
-            return await HasProLicense();
+            var verified = Volatile.Read(ref _verified);
+            return verified is not null && verified.ExpireDate > DateTimeOffset.UtcNow
+                ? verified
+                : LicenseInfo.Community;
         }
     }
+
+    internal SemaphoreSlim UpdateLock { get; } = new(1);
+
+    internal void Publish(LicenseInfo? verified) => Volatile.Write(ref _verified, verified);
+
+    public bool HasProfessionalAccess =>
+        Current.LicenseType is LicenseType.Professional or LicenseType.Enterprise;
+
+    public bool HasEnterpriseAccess => Current.LicenseType == LicenseType.Enterprise;
+
+    public Task<bool> HasProLicense() => Task.FromResult(HasProfessionalAccess);
+
+    public Task<bool> HasEnterpriseLicense() => Task.FromResult(HasEnterpriseAccess);
+
+    public Task<bool> HasEmailTrackingAccess() => HasEnterpriseLicense();
+
+    public Task<bool> HasUnsubscribeAccess() => HasEnterpriseLicense();
+
+    public Task<bool> HasTiktokEmailCrawlerAccess() => HasEnterpriseLicense();
+
+    public Task<bool> HasDynamicProxyAccess() => HasProLicense();
+
+    public Task<bool> HasJsVariableAccess() => HasProLicense();
 }
