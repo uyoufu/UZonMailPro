@@ -12,7 +12,7 @@ public sealed class UzonServerLicenseClient(
 {
     internal const string ClientName = "UzonServerLicensing";
     internal static readonly Uri BaseUri =
-        new("https://api.uzonserver.uzoncloud.com/api/v1/licensing/uzonmail/");
+        new("https://api.uzoncloud.com/api/v1/licensing/");
 
     internal Task<LicenseResponse> Activate(
         string code,
@@ -38,7 +38,7 @@ public sealed class UzonServerLicenseClient(
         {
             using var response = await client.PostAsJsonAsync(
                 operation,
-                new { code, deviceId },
+                new { product = "uzonmail", code, deviceId },
                 cancellationToken
             );
             return await ReadResponse(operation, response, cancellationToken);
